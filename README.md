@@ -40,9 +40,14 @@ CMake options:
 | `--fastopen` | Accept TCP Fast Open on listeners. Upstream connects never use it, so a dead upstream is detected while connecting. |
 | `--max-conns N` | Cap on concurrent sessions. |
 | `-4` / `-6` | Use IPv4 only / IPv6 only. |
-| `--prefer-ipv4` / `--prefer-ipv6` | Which family to try first when a hostname resolves to both. |
+| `--prefer-ipv4` / `--prefer-ipv6` | Which family to try first when a hostname resolves to both. Applies within each target; failover targets keep their order. |
 | `--resolve-interval SEC` | Re-resolve upstream hostnames periodically. |
 | `-v` / `-vv` | `-v` logs errors. `-vv` also prints stats every 10 s. |
+
+Byte sizes accept a `k`, `m` or `g` suffix and are capped at `1g`.
+`--keepalive` is capped at 32767 s (the kernel limit) and `--threads` at 4096.
+Values must be plain decimal digits; anything out of range is rejected at
+startup rather than truncated.
 
 ### Addresses and IPv6
 
@@ -53,11 +58,26 @@ CMake options:
 | `[2001:db8::1]:80`, `[fe80::1%eth0]:80` | IPv6 literals (scope IDs supported). |
 | `host:PORT` | Resolved with `AF_UNSPEC`. Every address returned is used. |
 
-Any mix of families works: v4→v6, v6→v4, and so on. When a target has several
-addresses, they are tried in order until one connects. Each worker remembers
-the address that worked last, so later connections skip a dead address or
-family. That memory lasts 10 s; after it, the next connection starts from the
-first address again, so the relay fails back once a primary recovers.
+Ports must be 1–65535. Two rules can't listen on the same address. Because a
+dual-stack `:PORT` listener also receives IPv4, it conflicts with a
+`0.0.0.0:PORT` rule; use `[::]:PORT` and `0.0.0.0:PORT` to split the families
+between rules. A specific address such as `127.0.0.1:PORT` can sit next to a
+wildcard rule; the kernel always prefers the more specific listener.
+
+### Failover
+
+Any mix of families works: v4→v6, v6→v4, and so on. A rule's upstream
+addresses are the `-t` targets in order, each expanded to the addresses it
+resolves to. They are tried in that order until one connects, each attempt
+bounded by `--connect-timeout`. Upstream connects are plain TCP handshakes, so
+a refused or unreachable address is detected before any client data is sent.
+
+Each worker remembers the address that worked last, so later connections skip
+a dead address or family. That memory lasts 10 s. After it, one connection
+starts from the first address again; if the primary is back, the rule fails
+back to it, otherwise the probe falls through to the next address and the
+timer restarts. A primary that drops packets therefore costs one probe
+connection a `--connect-timeout` wait every 10 s per worker.
 
 ## Design
 
@@ -150,9 +170,11 @@ build/tcpbench hold   127.0.0.1:18102 -c 10000
 
 ```
 python3 tests/test_relay.py [build/tinyrelay] [build/tcpbench]
+python3 tests/test_relay.py build-asan/tinyrelay build-asan/tcpbench   # ASan + UBSan
 ```
 
-Every test runs in both splice and copy mode. The suite covers:
+Every test runs in both splice and copy mode. A full run takes about 30 s,
+mostly the timeout and failback tests waiting on real timers. The suite covers:
 - 64 MiB echo integrity (sha256),
 - half-close in both directions, RST propagation, upstream refused,
 - connect timeout (against a probed blackhole address),

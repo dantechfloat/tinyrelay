@@ -37,7 +37,7 @@ CMake options:
 | `--keepalive SEC` | Turn on TCP keepalive with this idle time. |
 | `--sndbuf / --rcvbuf BYTES` | Fixed socket buffer sizes. The default is kernel autotuning. |
 | `--no-nodelay` | Keep Nagle's algorithm on. By default `TCP_NODELAY` is set on both sides. |
-| `--fastopen` | TCP Fast Open on listeners and on upstream connects. |
+| `--fastopen` | Accept TCP Fast Open on listeners. Upstream connects never use it, so a dead upstream is detected while connecting. |
 | `--max-conns N` | Cap on concurrent sessions. |
 | `-4` / `-6` | Use IPv4 only / IPv6 only. |
 | `--prefer-ipv4` / `--prefer-ipv6` | Which family to try first when a hostname resolves to both. |
@@ -56,7 +56,8 @@ CMake options:
 Any mix of families works: v4→v6, v6→v4, and so on. When a target has several
 addresses, they are tried in order until one connects. Each worker remembers
 the address that worked last, so later connections skip a dead address or
-family.
+family. That memory lasts 10 s; after it, the next connection starts from the
+first address again, so the relay fails back once a primary recovers.
 
 ## Design
 

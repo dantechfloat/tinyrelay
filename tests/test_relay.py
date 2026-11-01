@@ -49,12 +49,12 @@ HAVE_V6 = ipv6_ok()
 class Server:
     """Threaded TCP server running handler(conn) per connection."""
 
-    def __init__(self, handler, host="127.0.0.1", family=socket.AF_INET):
+    def __init__(self, handler, host="127.0.0.1", family=socket.AF_INET, bind_port=0):
         self.sock = socket.socket(family, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         if family == socket.AF_INET6:
             self.sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-        self.sock.bind((host, 0))
+        self.sock.bind((host, bind_port))
         self.sock.listen(1024)
         self.port = self.sock.getsockname()[1]
         self.handler = handler
@@ -361,6 +361,24 @@ def test_failover_to_next_target():
             assert recv_all(s) == b"second"
             s.close()
     srv.close()
+
+
+def test_failback_to_first_target():
+    backup = Server(lambda c: c.sendall(b"backup"))
+    first, lp = port(), port()
+    with Relay([(":%d" % lp, "127.0.0.1:%d,127.0.0.1:%d" % (first, backup.port))]):
+        for _ in range(4):
+            s = connect("127.0.0.1", lp)
+            assert recv_all(s) == b"backup"
+            s.close()
+        primary = Server(lambda c: c.sendall(b"primary"), bind_port=first)
+        time.sleep(10.5)  # past the failback interval
+        for _ in range(4):
+            s = connect("127.0.0.1", lp)
+            assert recv_all(s) == b"primary"
+            s.close()
+        primary.close()
+    backup.close()
 
 
 def test_many_connections_no_leak():

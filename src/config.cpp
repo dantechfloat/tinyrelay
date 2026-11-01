@@ -37,7 +37,7 @@ static void usage(FILE* out) {
         "      --sndbuf BYTES        SO_SNDBUF for both sides (default: autotune)\n"
         "      --rcvbuf BYTES        SO_RCVBUF for both sides (default: autotune)\n"
         "      --no-nodelay          leave Nagle's algorithm enabled\n"
-        "      --fastopen            TCP Fast Open on listeners and upstream connects\n"
+        "      --fastopen            accept TCP Fast Open on listeners\n"
         "      --max-conns N         cap concurrent sessions (default unlimited)\n"
         "  -4, --ipv4-only           use IPv4 only (listen and upstream)\n"
         "  -6, --ipv6-only           use IPv6 only (listen and upstream)\n"

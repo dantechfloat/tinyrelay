@@ -144,7 +144,13 @@ void Worker::on_accept(Listener& l) {
         s->rule = static_cast<uint32_t>(l.rule);
         s->targets = rule.targets.load(std::memory_order_acquire);
         auto& rs = rule_state_[l.rule];
-        s->first_addr = rs.gen == s->targets.get() ? static_cast<uint32_t>(rs.preferred) : 0;
+        s->first_addr = 0;
+        if (rs.gen == s->targets && rs.preferred != 0) {
+            if (now_ms_ < rs.retry_ms)
+                s->first_addr = rs.preferred;
+            else
+                rs.retry_ms = now_ms_ + RuleState::kFailbackMs;  // this one probes
+        }
         connecting_.push_back(s, UINT64_MAX);
         if (!add_fd(fd, &s->client, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET)) {
             kill(s, false);

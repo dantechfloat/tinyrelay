@@ -67,8 +67,14 @@ void Worker::on_upstream_connect_event(Session* s, uint32_t events) {
 void Worker::on_connected(Session* s) {
     s->state = SessionState::Relaying;
     auto& rs = rule_state_[s->rule];
-    rs.gen = s->targets.get();
-    rs.preferred = s->cur_addr;
+    // Only learn from sessions that failed over or reached addrs[0]; one
+    // that started from a stale preference must not undo a failback.
+    if ((rs.gen != s->targets || rs.preferred != s->cur_addr) &&
+        (s->attempt > 1 || s->cur_addr == 0)) {
+        rs.gen = s->targets;
+        rs.preferred = s->cur_addr;
+        rs.retry_ms = now_ms_ + RuleState::kFailbackMs;
+    }
     s->targets.reset();
     s->touched_ms = now_ms_;
     relaying_.move_to_back(s, opt_.idle_timeout ? now_ms_ + static_cast<uint64_t>(opt_.idle_timeout) * 1000

@@ -111,7 +111,9 @@ int start_connect(const SockAddr& addr, const Options& opt, bool* in_progress) {
     tune_socket(fd, opt);
     if (opt.rcvbuf > 0) setint(fd, SOL_SOCKET, SO_RCVBUF, opt.rcvbuf);
     if (opt.sndbuf > 0) setint(fd, SOL_SOCKET, SO_SNDBUF, opt.sndbuf);
-    if (opt.fastopen) setint(fd, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, 1);
+    // No TCP_FASTOPEN_CONNECT: it makes connect() report success before any
+    // SYN is sent, which stalls protocols where the server speaks first and
+    // hides unreachable upstreams from failover and the connect timeout.
     if (connect(fd, addr.sa(), addr.len) == 0) {
         *in_progress = false;
         return fd;

@@ -56,10 +56,14 @@ public:
     WorkerStats stats;
 
 private:
-    // Per-rule upstream preference: the address that last connected.
+    // Per-rule upstream preference: the address that last connected. A
+    // preference past addrs[0] expires so earlier targets get retried.
     struct RuleState {
-        const AddrList* gen = nullptr;
-        std::size_t preferred = 0;
+        static constexpr uint64_t kFailbackMs = 10000;
+        // Owning, so a newly resolved list can never reuse this one's address.
+        std::shared_ptr<const AddrList> gen;
+        uint32_t preferred = 0;
+        uint64_t retry_ms = 0;  // after this, one session starts from addrs[0]
     };
 
     void dispatch(epoll_event& ev);

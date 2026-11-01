@@ -42,6 +42,34 @@ struct AddrList {
     std::vector<SockAddr> addrs;
 };
 
+// atomic<shared_ptr<T>>. libstdc++ only provides the specialization from
+// GCC 12; older ones fall back to the (C++20-deprecated) free functions.
+template <class T>
+class AtomicSharedPtr {
+public:
+    std::shared_ptr<T> load(std::memory_order mo = std::memory_order_seq_cst) const {
+#if defined(__cpp_lib_atomic_shared_ptr)
+        return p_.load(mo);
+#else
+        return std::atomic_load_explicit(&p_, mo);
+#endif
+    }
+    void store(std::shared_ptr<T> v, std::memory_order mo = std::memory_order_seq_cst) {
+#if defined(__cpp_lib_atomic_shared_ptr)
+        p_.store(std::move(v), mo);
+#else
+        std::atomic_store_explicit(&p_, std::move(v), mo);
+#endif
+    }
+
+private:
+#if defined(__cpp_lib_atomic_shared_ptr)
+    std::atomic<std::shared_ptr<T>> p_;
+#else
+    std::shared_ptr<T> p_;
+#endif
+};
+
 struct Rule {
     std::string from, to;
     struct Target {
@@ -49,7 +77,7 @@ struct Rule {
     };
     std::vector<Target> to_list;  // tried in order; each may resolve to many
     std::vector<ListenAddr> listen;
-    std::atomic<std::shared_ptr<const AddrList>> targets;
+    AtomicSharedPtr<const AddrList> targets;
 };
 
 // Parses argv into options and rules (listen side resolved, targets not yet).

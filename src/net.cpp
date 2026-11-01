@@ -41,6 +41,17 @@ std::string SockAddr::str() const {
     return "?";
 }
 
+SockAddr ipv4_any(const SockAddr& a) {
+    SockAddr out;
+    auto* s = reinterpret_cast<sockaddr_in*>(&out.ss);
+    s->sin_family = AF_INET;
+    s->sin_port = a.family() == AF_INET6 ? reinterpret_cast<const sockaddr_in6*>(&a.ss)->sin6_port
+                                         : reinterpret_cast<const sockaddr_in*>(&a.ss)->sin_port;
+    s->sin_addr.s_addr = htonl(INADDR_ANY);
+    out.len = sizeof(*s);
+    return out;
+}
+
 bool split_host_port(const std::string& in, std::string& host, std::string& port,
                      std::string& err) {
     if (!in.empty() && in[0] == '[') {

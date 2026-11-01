@@ -56,17 +56,23 @@ int main(int argc, char** argv) {
     parse_args(argc, argv, opt, rules);
 
     // Two rules on the same address would silently share connections via
-    // SO_REUSEPORT; reject that up front.
+    // SO_REUSEPORT; reject that up front. A dual-stack [::]:P also receives
+    // IPv4, so it claims 0.0.0.0:P as well.
     std::vector<SockAddr> seen;
     for (auto& r : rules) {
+        std::vector<SockAddr> claims;
         for (auto& la : r->listen) {
-            if (std::find(seen.begin(), seen.end(), la.addr) != seen.end()) {
+            claims.push_back(la.addr);
+            if (la.v6only == 0) claims.push_back(ipv4_any(la.addr));
+        }
+        for (auto& a : claims) {
+            if (std::find(seen.begin(), seen.end(), a) != seen.end()) {
                 fprintf(stderr, "tinyrelay: listen address %s used by more than one rule\n",
-                        la.addr.str().c_str());
+                        a.str().c_str());
                 return 2;
             }
-            seen.push_back(la.addr);
         }
+        seen.insert(seen.end(), claims.begin(), claims.end());
     }
 
     for (auto& r : rules) {

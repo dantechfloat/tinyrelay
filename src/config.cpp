@@ -10,8 +10,16 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
+#include <climits>
 
 namespace tr {
+
+// Option ceilings: byte sizes must fit the uint32_t offsets on the data path,
+// and the kernel caps TCP_KEEPIDLE at 32767 s.
+static constexpr long long kMaxBytes = 1LL << 30;
+static constexpr long long kMaxThreads = 4096;
+static constexpr long long kMaxKeepIdle = 32767;
 
 static void usage(FILE* out) {
     fputs(
@@ -54,20 +62,25 @@ static void usage(FILE* out) {
     exit(2);
 }
 
-static long long parse_num(const char* name, const char* s, bool allow_suffix) {
+// Non-negative decimal, optionally with a k/m/g suffix, at most `max`.
+static long long parse_num(const char* name, const char* s, bool allow_suffix, long long max) {
+    const std::string bad = std::string("invalid value for --") + name + ": " + s;
+    if (!isdigit(static_cast<unsigned char>(*s))) die(bad);
     char* end = nullptr;
     errno = 0;
     long long v = strtoll(s, &end, 10);
-    if (errno || end == s || v < 0) die(std::string("invalid value for --") + name + ": " + s);
+    if (errno) die(bad);
+    int shift = 0;
     if (allow_suffix && *end) {
         switch (*end | 0x20) {
-            case 'k': v <<= 10; ++end; break;
-            case 'm': v <<= 20; ++end; break;
-            case 'g': v <<= 30; ++end; break;
+            case 'k': shift = 10; ++end; break;
+            case 'm': shift = 20; ++end; break;
+            case 'g': shift = 30; ++end; break;
         }
     }
-    if (*end) die(std::string("invalid value for --") + name + ": " + s);
-    return v;
+    if (*end) die(bad);
+    if (v > (max >> shift)) die(bad + " (max " + std::to_string(max) + ")");
+    return v << shift;
 }
 
 static int ai_family(Family f) {
@@ -108,10 +121,13 @@ static int lookup(const std::string& host, const std::string& port, int family, 
     return 0;
 }
 
+// 1-65535, digits only.
 static void check_port(const std::string& port, const std::string& spec) {
-    char* end = nullptr;
-    long p = strtol(port.c_str(), &end, 10);
-    if (*end || p < 0 || p > 65535) die("invalid port in '" + spec + "'");
+    if (port.empty() || port.size() > 5 ||
+        port.find_first_not_of("0123456789") != std::string::npos)
+        die("invalid port in '" + spec + "'");
+    long p = strtol(port.c_str(), nullptr, 10);
+    if (p < 1 || p > 65535) die("invalid port in '" + spec + "'");
 }
 
 static void resolve_listen(Rule& r, const Options& opt) {
@@ -152,21 +168,24 @@ static void resolve_listen(Rule& r, const Options& opt) {
 std::shared_ptr<const AddrList> resolve_target(const Rule& r, const Options& opt,
                                                std::string& err) {
     auto list = std::make_shared<AddrList>();
+    auto& addrs = list->addrs;
     for (const auto& t : r.to_list) {
-        int rc = lookup(t.host, t.port, ai_family(opt.family), false, list->addrs);
+        const std::size_t first = addrs.size();
+        int rc = lookup(t.host, t.port, ai_family(opt.family), false, addrs);
         if (rc != 0) {
             err = "cannot resolve '" + t.host + "': " + gai_strerror(rc);
             return nullptr;
         }
+        // Reorder within this target only: failover targets stay in order.
+        if (opt.prefer) {
+            int fam = opt.prefer == 4 ? AF_INET : AF_INET6;
+            std::stable_partition(addrs.begin() + static_cast<std::ptrdiff_t>(first), addrs.end(),
+                                  [fam](const SockAddr& a) { return a.family() == fam; });
+        }
     }
-    if (list->addrs.empty()) {
+    if (addrs.empty()) {
         err = "no usable address for '" + r.to + "'";
         return nullptr;
-    }
-    if (opt.prefer) {
-        int fam = opt.prefer == 4 ? AF_INET : AF_INET6;
-        std::stable_partition(list->addrs.begin(), list->addrs.end(),
-                              [fam](const SockAddr& a) { return a.family() == fam; });
     }
     return list;
 }
@@ -216,24 +235,24 @@ void parse_args(int argc, char** argv, Options& opt, std::vector<std::unique_ptr
                     die("--to must follow a --from");
                 rules.back()->to = optarg;
                 break;
-            case 'n': opt.threads = static_cast<int>(parse_num("threads", optarg, false)); break;
+            case 'n': opt.threads = static_cast<int>(parse_num("threads", optarg, false, kMaxThreads)); break;
             case O_NOAFF: opt.pin = false; break;
-            case O_PIPE: opt.pipe_size = parse_num("pipe-size", optarg, true); break;
+            case O_PIPE: opt.pipe_size = parse_num("pipe-size", optarg, true, kMaxBytes); break;
             case O_NOSPLICE: opt.use_splice = false; break;
-            case O_BUF: opt.buf_size = parse_num("buffer-size", optarg, true); break;
-            case O_IDLE: opt.idle_timeout = static_cast<int>(parse_num("idle-timeout", optarg, false)); break;
-            case O_CONN: opt.connect_timeout = static_cast<int>(parse_num("connect-timeout", optarg, false)); break;
-            case O_KA: opt.keepalive = static_cast<int>(parse_num("keepalive", optarg, false)); break;
-            case O_SND: opt.sndbuf = static_cast<int>(parse_num("sndbuf", optarg, true)); break;
-            case O_RCV: opt.rcvbuf = static_cast<int>(parse_num("rcvbuf", optarg, true)); break;
+            case O_BUF: opt.buf_size = parse_num("buffer-size", optarg, true, kMaxBytes); break;
+            case O_IDLE: opt.idle_timeout = static_cast<int>(parse_num("idle-timeout", optarg, false, INT_MAX)); break;
+            case O_CONN: opt.connect_timeout = static_cast<int>(parse_num("connect-timeout", optarg, false, INT_MAX)); break;
+            case O_KA: opt.keepalive = static_cast<int>(parse_num("keepalive", optarg, false, kMaxKeepIdle)); break;
+            case O_SND: opt.sndbuf = static_cast<int>(parse_num("sndbuf", optarg, true, kMaxBytes)); break;
+            case O_RCV: opt.rcvbuf = static_cast<int>(parse_num("rcvbuf", optarg, true, kMaxBytes)); break;
             case O_NONODELAY: opt.nodelay = false; break;
             case O_TFO: opt.fastopen = true; break;
-            case O_MAX: opt.max_conns = parse_num("max-conns", optarg, false); break;
+            case O_MAX: opt.max_conns = parse_num("max-conns", optarg, false, LLONG_MAX); break;
             case '4': opt.family = Family::V4; break;
             case '6': opt.family = Family::V6; break;
             case O_P4: opt.prefer = 4; break;
             case O_P6: opt.prefer = 6; break;
-            case O_RESOLVE: opt.resolve_interval = static_cast<int>(parse_num("resolve-interval", optarg, false)); break;
+            case O_RESOLVE: opt.resolve_interval = static_cast<int>(parse_num("resolve-interval", optarg, false, INT_MAX)); break;
             case 'v': ++opt.verbose; break;
             case 'h': usage(stdout); exit(0);
             default: usage(stderr); exit(2);

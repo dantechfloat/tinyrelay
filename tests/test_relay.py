@@ -96,13 +96,14 @@ class Relay:
         args += ["-n", "2", *extra, *MODE_ARGS]
         self.proc = subprocess.Popen(args, stderr=subprocess.PIPE, text=True)
         self.ports = []
-        last = ""
+        self.banner = []
         # Wait for the startup banner (printed after listeners are bound).
         while True:
             line = self.proc.stderr.readline()
             if not line:
+                last = self.banner[-1] if self.banner else ""
                 raise RuntimeError("relay exited: rc=%s: %s" % (self.proc.wait(), last))
-            last = line.strip()
+            self.banner.append(line.strip())
             if "workers," in line:
                 break
         threading.Thread(target=self.proc.stderr.read, daemon=True).start()
@@ -298,6 +299,41 @@ def test_duplicate_listen_rejected():
                         "-f", "127.0.0.1:%d" % lp, "-t", "127.0.0.1:2"],
                        capture_output=True, text=True, timeout=5)
     assert r.returncode != 0 and "more than one rule" in r.stderr
+
+
+def test_dual_stack_overlapping_ipv4_wildcard_rejected():
+    lp = port()
+    for a, b in ((":%d", "0.0.0.0:%d"), ("0.0.0.0:%d", ":%d")):
+        r = subprocess.run([RELAY, "-f", a % lp, "-t", "127.0.0.1:1", "-f", b % lp, "-t", "127.0.0.1:2"],
+                           capture_output=True, text=True, timeout=5)
+        assert r.returncode != 0 and "more than one rule" in r.stderr, r.stderr
+
+
+def test_prefer_family_keeps_target_order():
+    lp = port()
+    with Relay([(":%d" % lp, "[::1]:1001,127.0.0.1:1002")], ["--prefer-ipv4"]) as r:
+        line = next(l for l in r.banner if "->" in l)
+        assert line.endswith("[[::1]:1001, 127.0.0.1:1002]"), line
+
+
+def rejected(*args):
+    r = subprocess.run([RELAY, *args], capture_output=True, text=True, timeout=5)
+    return r.returncode == 2 and "tinyrelay:" in r.stderr
+
+
+def test_out_of_range_options_rejected():
+    rule = ["-f", "127.0.0.1:%d" % port(), "-t", "127.0.0.1:1"]
+    for opt in (["--no-splice", "--buffer-size", "4g"], ["--pipe-size", "2g"],
+                ["--idle-timeout", "3000000000"], ["--sndbuf", "4g"], ["--keepalive", "40000"],
+                ["--threads", "+2"], ["--connect-timeout", " 5"], ["--rcvbuf", "99999999999999g"]):
+        assert rejected(*rule, *opt), opt
+
+
+def test_bad_ports_rejected():
+    lp = port()
+    for frm, to in ((":0", "127.0.0.1:80"), (":%d" % lp, "127.0.0.1:0"), (":+%d" % lp, "127.0.0.1:80"),
+                    (":%d" % lp, "127.0.0.1: 80"), (":%d" % lp, "127.0.0.1:65536")):
+        assert rejected("-f", frm, "-t", to), (frm, to)
 
 
 def test_v4_and_v6_wildcards_coexist():

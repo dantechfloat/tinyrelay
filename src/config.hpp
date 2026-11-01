@@ -1,0 +1,63 @@
+// Command-line options, relay rules and address resolution.
+#pragma once
+
+#include "net.hpp"
+
+#include <atomic>
+#include <cstddef>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace tr {
+
+enum class Family { Any, V4, V6 };
+
+struct Options {
+    int threads = 0;                  // 0 = one per available CPU
+    bool pin = true;                  // pin worker i to CPU i
+    bool use_splice = true;
+    std::size_t pipe_size = 256 * 1024;
+    std::size_t buf_size = 64 * 1024;  // --no-splice per-direction buffer
+    int idle_timeout = 300;           // seconds, 0 = never
+    int connect_timeout = 10;         // seconds per upstream address attempt
+    int keepalive = 0;                // TCP keepalive idle seconds, 0 = off
+    int sndbuf = 0, rcvbuf = 0;       // 0 = kernel autotuning
+    bool nodelay = true;
+    bool fastopen = false;
+    std::size_t max_conns = 0;        // 0 = unlimited
+    Family family = Family::Any;      // restricts listen and upstream families
+    int prefer = 0;                   // 4 or 6: try that family first upstream
+    int resolve_interval = 0;         // seconds, 0 = resolve once at startup
+    int verbose = 0;
+};
+
+struct ListenAddr {
+    SockAddr addr;
+    int v6only = -1;
+};
+
+// Immutable once published; workers grab a reference per new connection.
+struct AddrList {
+    std::vector<SockAddr> addrs;
+};
+
+struct Rule {
+    std::string from, to;
+    struct Target {
+        std::string host, port;
+    };
+    std::vector<Target> to_list;  // tried in order; each may resolve to many
+    std::vector<ListenAddr> listen;
+    std::atomic<std::shared_ptr<const AddrList>> targets;
+};
+
+// Parses argv into options and rules (listen side resolved, targets not yet).
+// Prints usage and exits on --help or malformed input.
+void parse_args(int argc, char** argv, Options& opt, std::vector<std::unique_ptr<Rule>>& rules);
+
+// Resolves a rule's target. Returns nullptr and fills err on failure.
+std::shared_ptr<const AddrList> resolve_target(const Rule& r, const Options& opt,
+                                               std::string& err);
+
+}  // namespace tr

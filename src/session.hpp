@@ -1,0 +1,56 @@
+// Session = one relayed connection: a client socket, an upstream socket and
+// two independent one-way directions between them.
+#pragma once
+
+#include "config.hpp"
+#include "lru.hpp"
+#include "pipe_pool.hpp"
+
+#include <cstdint>
+#include <memory>
+
+namespace tr {
+
+enum class EpKind : uint8_t { Listener, Client, Upstream };
+
+// What epoll_event.data.ptr points at. Readiness is cached because the
+// sockets are edge-triggered: a flag stays set until a syscall says EAGAIN.
+struct Endpoint {
+    EpKind kind;
+    bool readable = false;
+    bool writable = false;
+    int fd = -1;
+    void* owner = nullptr;
+};
+
+// Bytes in flight from one socket to the other. Splice mode borrows `pipe`,
+// copy mode borrows `buf`; either is returned to the pool once drained.
+struct Direction {
+    Pipe pipe;
+    char* buf = nullptr;
+    uint32_t off = 0;      // copy mode: first unsent byte in buf
+    uint32_t pending = 0;  // bytes received but not yet sent
+    bool eof = false;      // source reached EOF
+    bool shut = false;     // EOF forwarded via shutdown(SHUT_WR)
+};
+
+enum class SessionState : uint8_t { Connecting, Relaying, Dead };
+
+// The TimerNode base links the session into exactly one of the worker's
+// deadline lists for its whole life.
+struct Session : TimerNode {
+    Endpoint client{EpKind::Client};
+    Endpoint upstream{EpKind::Upstream};
+    Direction up;    // client -> upstream
+    Direction down;  // upstream -> client
+    SessionState state = SessionState::Connecting;
+    bool queued = false;  // sitting in the worker's resume queue
+    uint32_t rule = 0;
+    uint32_t attempt = 0;     // upstream addresses tried so far
+    uint32_t first_addr = 0;  // index the attempt sequence started from
+    uint32_t cur_addr = 0;
+    uint64_t touched_ms = 0;
+    std::shared_ptr<const AddrList> targets;  // held only while connecting
+};
+
+}  // namespace tr

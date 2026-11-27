@@ -16,10 +16,12 @@
 namespace tr {
 
 // Option ceilings: byte sizes must fit the uint32_t offsets on the data path,
-// and the kernel caps TCP_KEEPIDLE at 32767 s.
+// the kernel caps TCP_KEEPIDLE at 32767 s, and TCP_USER_TIMEOUT is an int of
+// milliseconds.
 static constexpr long long kMaxBytes = 1LL << 30;
 static constexpr long long kMaxThreads = 4096;
 static constexpr long long kMaxKeepIdle = 32767;
+static constexpr long long kMaxUserTimeout = INT_MAX / 1000;
 
 static void usage(FILE* out) {
     fputs(
@@ -40,8 +42,15 @@ static void usage(FILE* out) {
         "      --no-splice           copy through user-space buffers instead of splice\n"
         "      --buffer-size BYTES   per-direction buffer with --no-splice (default 64K)\n"
         "      --idle-timeout SEC    close sessions idle this long (default 300, 0=off)\n"
+        "      --stall-timeout SEC   reset a session when one direction has data waiting\n"
+        "                            but delivers none for this long (default: the\n"
+        "                            idle timeout, 0=off)\n"
         "      --connect-timeout SEC per-address upstream connect timeout (default 10)\n"
         "      --keepalive SEC       enable TCP keepalive with this idle time (default off)\n"
+        "      --user-timeout SEC    TCP_USER_TIMEOUT: abort a side whose sent data stays\n"
+        "                            unacknowledged this long (default: kernel, 0)\n"
+        "      --notsent-lowat BYTES cap unsent bytes queued in each socket\n"
+        "                            (default 128K, 0=kernel default)\n"
         "      --sndbuf BYTES        SO_SNDBUF for both sides (default: autotune)\n"
         "      --rcvbuf BYTES        SO_RCVBUF for both sides (default: autotune)\n"
         "      --no-nodelay          leave Nagle's algorithm enabled\n"
@@ -193,7 +202,7 @@ std::shared_ptr<const AddrList> resolve_target(const Rule& r, const Options& opt
 void parse_args(int argc, char** argv, Options& opt, std::vector<std::unique_ptr<Rule>>& rules) {
     enum {
         O_NOAFF = 256, O_PIPE, O_NOSPLICE, O_BUF, O_IDLE, O_CONN, O_KA, O_SND, O_RCV,
-        O_NONODELAY, O_TFO, O_MAX, O_P4, O_P6, O_RESOLVE,
+        O_NONODELAY, O_TFO, O_MAX, O_P4, O_P6, O_RESOLVE, O_STALL, O_UTO, O_LOWAT,
     };
     static const option longopts[] = {
         {"from", required_argument, nullptr, 'f'},
@@ -204,8 +213,11 @@ void parse_args(int argc, char** argv, Options& opt, std::vector<std::unique_ptr
         {"no-splice", no_argument, nullptr, O_NOSPLICE},
         {"buffer-size", required_argument, nullptr, O_BUF},
         {"idle-timeout", required_argument, nullptr, O_IDLE},
+        {"stall-timeout", required_argument, nullptr, O_STALL},
         {"connect-timeout", required_argument, nullptr, O_CONN},
         {"keepalive", required_argument, nullptr, O_KA},
+        {"user-timeout", required_argument, nullptr, O_UTO},
+        {"notsent-lowat", required_argument, nullptr, O_LOWAT},
         {"sndbuf", required_argument, nullptr, O_SND},
         {"rcvbuf", required_argument, nullptr, O_RCV},
         {"no-nodelay", no_argument, nullptr, O_NONODELAY},
@@ -241,8 +253,11 @@ void parse_args(int argc, char** argv, Options& opt, std::vector<std::unique_ptr
             case O_NOSPLICE: opt.use_splice = false; break;
             case O_BUF: opt.buf_size = parse_num("buffer-size", optarg, true, kMaxBytes); break;
             case O_IDLE: opt.idle_timeout = static_cast<int>(parse_num("idle-timeout", optarg, false, INT_MAX)); break;
+            case O_STALL: opt.stall_timeout = static_cast<int>(parse_num("stall-timeout", optarg, false, INT_MAX)); break;
             case O_CONN: opt.connect_timeout = static_cast<int>(parse_num("connect-timeout", optarg, false, INT_MAX)); break;
             case O_KA: opt.keepalive = static_cast<int>(parse_num("keepalive", optarg, false, kMaxKeepIdle)); break;
+            case O_UTO: opt.user_timeout = static_cast<int>(parse_num("user-timeout", optarg, false, kMaxUserTimeout)); break;
+            case O_LOWAT: opt.notsent_lowat = static_cast<int>(parse_num("notsent-lowat", optarg, true, kMaxBytes)); break;
             case O_SND: opt.sndbuf = static_cast<int>(parse_num("sndbuf", optarg, true, kMaxBytes)); break;
             case O_RCV: opt.rcvbuf = static_cast<int>(parse_num("rcvbuf", optarg, true, kMaxBytes)); break;
             case O_NONODELAY: opt.nodelay = false; break;
@@ -266,6 +281,7 @@ void parse_args(int argc, char** argv, Options& opt, std::vector<std::unique_ptr
     if (opt.connect_timeout <= 0) die("--connect-timeout must be > 0");
     if (opt.pipe_size < 4096) die("--pipe-size must be at least 4096");
     if (opt.buf_size < 1024) die("--buffer-size must be at least 1024");
+    if (opt.stall_timeout < 0) opt.stall_timeout = opt.idle_timeout;
 
     for (auto& r : rules) {
         if (r->to.empty()) die("--from " + r->from + " has no --to");

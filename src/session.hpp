@@ -23,6 +23,14 @@ struct Endpoint {
     void* owner = nullptr;
 };
 
+struct Session;
+
+// Links one direction into the worker's stall list while it holds bytes the
+// destination will not take.
+struct StallNode : TimerNode {
+    Session* session = nullptr;
+};
+
 // Bytes in flight from one socket to the other. Splice mode borrows `pipe`,
 // copy mode borrows `buf`; either is returned to the pool once drained.
 struct Direction {
@@ -32,13 +40,17 @@ struct Direction {
     uint32_t pending = 0;  // bytes received but not yet sent
     bool eof = false;      // source reached EOF
     bool shut = false;     // EOF forwarded via shutdown(SHUT_WR)
+    StallNode stall;       // in the stall list while pending > 0
 };
 
 enum class SessionState : uint8_t { Connecting, Relaying, Dead };
 
 // The TimerNode base links the session into exactly one of the worker's
-// deadline lists for its whole life.
+// deadline lists for its whole life. Each direction's StallNode is linked
+// into the stall list independently.
 struct Session : TimerNode {
+    Session() { up.stall.session = down.stall.session = this; }
+
     Endpoint client{EpKind::Client};
     Endpoint upstream{EpKind::Upstream};
     Direction up;    // client -> upstream

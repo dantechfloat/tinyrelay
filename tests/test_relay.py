@@ -280,6 +280,83 @@ def test_idle_timeout():
     srv.close()
 
 
+def flood_handler(c):
+    """Streams to the peer forever and discards whatever it sends."""
+    def drain():
+        try:
+            while c.recv(1 << 16):
+                pass
+        except OSError:
+            pass
+    threading.Thread(target=drain, daemon=True).start()
+    buf = b"z" * (1 << 16)
+    while True:
+        c.sendall(buf)
+
+
+def test_stall_timeout_resets_stuck_direction():
+    # The client never reads but keeps sending, so the session is never idle;
+    # only the stalled downstream direction may end it.
+    srv = Server(flood_handler)
+    lp = port()
+    with Relay([("127.0.0.1:%d" % lp, "127.0.0.1:%d" % srv.port)],
+               ["--idle-timeout", "60", "--stall-timeout", "1"]):
+        c = connect("127.0.0.1", lp)
+        t0 = time.time()
+        try:
+            while time.time() - t0 < 8:
+                c.sendall(b"ping")
+                time.sleep(0.1)
+            raise AssertionError("stalled session was not reset")
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+        assert time.time() - t0 >= 0.9, "reset before the stall timeout"
+        c.close()
+    srv.close()
+
+
+def test_stall_timeout_spares_slow_reader():
+    srv = Server(flood_handler)
+    lp = port()
+    with Relay([("127.0.0.1:%d" % lp, "127.0.0.1:%d" % srv.port)],
+               ["--idle-timeout", "60", "--stall-timeout", "1"]):
+        c = connect("127.0.0.1", lp)
+        t0 = time.time()
+        while time.time() - t0 < 3:
+            got = 0
+            while got < (1 << 20):
+                got += len(c.recv(1 << 20))
+            time.sleep(0.3)
+        c.sendall(b"ping")
+        assert c.recv(1), "slow reader should stay connected"
+        c.close()
+    srv.close()
+
+
+def relay_send_queue(lp, client_port):
+    """tx_queue of the relay's socket towards client_port, from /proc/net/tcp."""
+    for line in open("/proc/net/tcp").read().splitlines()[1:]:
+        f = line.split()
+        if int(f[1].split(":")[1], 16) == lp and int(f[2].split(":")[1], 16) == client_port:
+            return int(f[4].split(":")[0], 16)
+    raise AssertionError("relay socket not found")
+
+
+def test_notsent_lowat_bounds_queued_bytes():
+    srv = Server(flood_handler)
+    lp = port()
+    sizes = {}
+    for lowat in ("0", "64k"):
+        with Relay([("127.0.0.1:%d" % lp, "127.0.0.1:%d" % srv.port)], ["--notsent-lowat", lowat]):
+            c = connect("127.0.0.1", lp)
+            time.sleep(1)  # never read: the relay queues until pushed back
+            sizes[lowat] = relay_send_queue(lp, c.getsockname()[1])
+            c.close()
+    srv.close()
+    assert sizes["64k"] < 512 * 1024, sizes
+    assert sizes["64k"] < sizes["0"], sizes
+
+
 def test_multiple_rules():
     a = Server(lambda c: c.sendall(b"A"))
     b = Server(lambda c: c.sendall(b"B"))
@@ -325,7 +402,9 @@ def test_out_of_range_options_rejected():
     rule = ["-f", "127.0.0.1:%d" % port(), "-t", "127.0.0.1:1"]
     for opt in (["--no-splice", "--buffer-size", "4g"], ["--pipe-size", "2g"],
                 ["--idle-timeout", "3000000000"], ["--sndbuf", "4g"], ["--keepalive", "40000"],
-                ["--threads", "+2"], ["--connect-timeout", " 5"], ["--rcvbuf", "99999999999999g"]):
+                ["--threads", "+2"], ["--connect-timeout", " 5"], ["--rcvbuf", "99999999999999g"],
+                ["--stall-timeout", "3000000000"], ["--user-timeout", "2200000"],
+                ["--notsent-lowat", "2g"], ["--user-timeout", "-1"]):
         assert rejected(*rule, *opt), opt
 
 

@@ -33,18 +33,21 @@ static bool is_ip_literal(const std::string& host) {
 
 static void print_stats(const std::vector<std::unique_ptr<Worker>>& workers, uint64_t& last_up,
                         uint64_t& last_down, double secs) {
-    uint64_t acc = 0, active = 0, fail = 0, up = 0, down = 0;
+    uint64_t acc = 0, active = 0, fail = 0, stalled = 0, up = 0, down = 0;
     for (auto& w : workers) {
         acc += w->stats.accepted.load(std::memory_order_relaxed);
         active += w->stats.active.load(std::memory_order_relaxed);
         fail += w->stats.connect_failed.load(std::memory_order_relaxed);
+        stalled += w->stats.stalled.load(std::memory_order_relaxed);
         up += w->stats.bytes_up.load(std::memory_order_relaxed);
         down += w->stats.bytes_down.load(std::memory_order_relaxed);
     }
     fprintf(stderr,
-            "[stats] active=%llu accepted=%llu connect_failed=%llu up=%.1fMB/s down=%.1fMB/s\n",
+            "[stats] active=%llu accepted=%llu connect_failed=%llu stalled=%llu up=%.1fMB/s "
+            "down=%.1fMB/s\n",
             static_cast<unsigned long long>(active), static_cast<unsigned long long>(acc),
-            static_cast<unsigned long long>(fail), static_cast<double>(up - last_up) / secs / 1e6,
+            static_cast<unsigned long long>(fail), static_cast<unsigned long long>(stalled),
+            static_cast<double>(up - last_up) / secs / 1e6,
             static_cast<double>(down - last_down) / secs / 1e6);
     last_up = up;
     last_down = down;

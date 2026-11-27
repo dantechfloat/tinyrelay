@@ -33,8 +33,11 @@ CMake options:
 | `--pipe-size BYTES` | Splice pipe capacity per direction. Default `256K`. |
 | `--no-splice` | Copy through user-space buffers instead of using splice (`--buffer-size`, default `64K`). |
 | `--idle-timeout SEC` | Close sessions that are idle this long. Default 300; 0 turns it off. |
+| `--stall-timeout SEC` | Reset a session when one direction has data waiting but delivers none of it for this long, even if the other direction is busy. Default: the `--idle-timeout` value; 0 turns it off. |
 | `--connect-timeout SEC` | Timeout for each upstream address attempt. Default 10. |
 | `--keepalive SEC` | Turn on TCP keepalive with this idle time. |
+| `--user-timeout SEC` | Set `TCP_USER_TIMEOUT` on both sides: the kernel aborts a socket whose sent data stays unacknowledged this long. Off by default. |
+| `--notsent-lowat BYTES` | Set `TCP_NOTSENT_LOWAT` on both sides, capping the bytes queued unsent in each socket. Default `128K`; 0 leaves the kernel default. |
 | `--sndbuf / --rcvbuf BYTES` | Fixed socket buffer sizes. The default is kernel autotuning. |
 | `--no-nodelay` | Keep Nagle's algorithm on. By default `TCP_NODELAY` is set on both sides. |
 | `--fastopen` | Accept TCP Fast Open on listeners. Upstream connects never use it, so a dead upstream is detected while connecting. |
@@ -45,7 +48,8 @@ CMake options:
 | `-v` / `-vv` | `-v` logs errors. `-vv` also prints stats every 10 s. |
 
 Byte sizes accept a `k`, `m` or `g` suffix and are capped at `1g`.
-`--keepalive` is capped at 32767 s (the kernel limit) and `--threads` at 4096.
+`--keepalive` is capped at 32767 s (the kernel limit), `--user-timeout` at
+2147483 s, and `--threads` at 4096.
 Values must be plain decimal digits; anything out of range is rejected at
 startup rather than truncated.
 
@@ -103,7 +107,11 @@ endpoint until a syscall returns `EAGAIN`, so there are no `epoll_ctl(MOD)`
 calls on the hot path.
 
 Backpressure falls out naturally: when the pipe is full the relay stops
-reading, and the sender's TCP window closes.
+reading, and the sender's TCP window closes. `TCP_NOTSENT_LOWAT` keeps that
+chain short: without it, a socket towards a slow or briefly stalled peer
+accepts unsent data up to its autotuned send buffer (`tcp_wmem` max, often
+4 MiB or more). That data then has to drain at the slow link's rate before
+anything newer gets through.
 
 Two details keep it correct:
 - With bytes still queued, `EAGAIN` from splice-in can mean the pipe has no
@@ -121,11 +129,21 @@ Two details keep it correct:
 - The client socket isn't read until upstream is connected. Early bytes stay
   in the kernel's receive queue.
 
-**Cheap timeouts.** Connect and idle deadlines use two intrusive lists per
-worker. Each list has a single fixed timeout, so appending at the tail keeps
-it sorted. Touching a session is an O(1) relink, at most once per loop
+**Cheap timeouts.** Connect, idle and stall deadlines use three intrusive
+lists per worker. Each list has a single fixed timeout, so appending at the
+tail keeps it sorted. Touching a session is an O(1) relink, at most once per loop
 iteration, and the sweep only looks at list heads. No per-connection timers
 or heap.
+
+**Stuck peers.** The idle timer is refreshed by any activity, so a session
+whose client keeps sending would never idle out even if nothing reaches the
+client any more. Each direction is therefore also in the stall list while it
+holds bytes its destination won't accept. The deadline restarts whenever
+some bytes are delivered, so slow readers are fine; a direction that delivers
+nothing for `--stall-timeout` resets the whole session. Bytes already handed
+to the kernel are outside the relay's view. `--user-timeout` covers those: it
+aborts a socket whose sent data goes unacknowledged. Both also end sessions
+whose peer deliberately stops reading for that long (a zero window).
 
 **Memory.** Sessions come from a per-worker slab. Sessions killed during an
 epoll batch are freed only after the batch ends, so later events in the same
@@ -178,7 +196,8 @@ mostly the timeout and failback tests waiting on real timers. The suite covers:
 - 64 MiB echo integrity (sha256),
 - half-close in both directions, RST propagation, upstream refused,
 - connect timeout (against a probed blackhole address),
-- idle timeout,
+- idle timeout, stall timeout (stuck direction reset, slow reader kept),
+- `--notsent-lowat` bounding the relay's queued bytes,
 - failover targets and failback,
 - multiple rules, duplicate-listen rejection (including dual-stack vs `0.0.0.0` overlap),
 - option range and port validation, `--prefer-ipv4/6` keeping failover order,
@@ -197,6 +216,11 @@ mostly the timeout and failback tests waiting on real timers. The suite covers:
 - `RLIMIT_NOFILE` is raised to the hard limit at startup. Each relaying
   session uses 2 sockets, plus 2 pipe fds per direction while data is in
   flight.
+- Behind a lossy or jittery client link, keep `--notsent-lowat` small so
+  stale data doesn't pile up in the relay. Add `--user-timeout` (for example
+  30) and, if needed, a shorter `--stall-timeout`, so dead sessions are reset
+  quickly and the client reconnects. Upstream receive buffers still autotune;
+  `--rcvbuf` caps them at the cost of throughput on high-latency upstreams.
 - For high connection rates, also raise `net.core.somaxconn` and widen
   `net.ipv4.ip_local_port_range`, since upstream connects use ephemeral ports.
 

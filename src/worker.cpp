@@ -199,6 +199,15 @@ void Worker::sweep() {
     }
     for (TimerNode* n; (n = relaying_.front()) && n->deadline_ms <= now_ms_;)
         kill(static_cast<Session*>(n), false);
+    // Data waiting with no byte delivered for the whole stall timeout: the
+    // peer is gone or not reading. Reset so the client notices and retries
+    // instead of the session being kept alive by the other direction.
+    for (TimerNode* n; (n = stalled_.front()) && n->deadline_ms <= now_ms_;) {
+        auto* s = static_cast<StallNode*>(n)->session;
+        log_err("relay: no progress for %d s, resetting session", opt_.stall_timeout);
+        WorkerStats::add(stats.stalled, 1);
+        kill(s, true);
+    }
 }
 
 void Worker::run() {

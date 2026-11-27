@@ -20,8 +20,12 @@ struct Options {
     std::size_t pipe_size = 256 * 1024;
     std::size_t buf_size = 64 * 1024;  // --no-splice per-direction buffer
     int idle_timeout = 300;           // seconds, 0 = never
+    int stall_timeout = -1;           // seconds a direction may hold unsendable
+                                      // bytes; -1 = same as idle_timeout, 0 = never
     int connect_timeout = 10;         // seconds per upstream address attempt
     int keepalive = 0;                // TCP keepalive idle seconds, 0 = off
+    int user_timeout = 0;             // TCP_USER_TIMEOUT seconds, 0 = kernel default
+    int notsent_lowat = 128 * 1024;   // TCP_NOTSENT_LOWAT bytes, 0 = kernel default
     int sndbuf = 0, rcvbuf = 0;       // 0 = kernel autotuning
     bool nodelay = true;
     bool fastopen = false;

@@ -89,6 +89,20 @@ void Worker::touch(Session* s) {
     relaying_.move_to_back(s, now_ms_ + static_cast<uint64_t>(opt_.idle_timeout) * 1000);
 }
 
+// A direction holding bytes is (re)armed whenever it delivers some, so its
+// deadline is the stall timeout after the last successful send. The relink
+// is skipped when the deadline would not change (now_ms_ is coarse).
+void Worker::track_stall(Direction& d, uint64_t moved) {
+    if (opt_.stall_timeout == 0) return;
+    if (d.pending == 0) {
+        TimerList::unlink(&d.stall);
+        return;
+    }
+    const uint64_t deadline = now_ms_ + static_cast<uint64_t>(opt_.stall_timeout) * 1000;
+    if (!d.stall.linked() || (moved && d.stall.deadline_ms != deadline))
+        stalled_.move_to_back(&d.stall, deadline);
+}
+
 void Worker::pump(Session* s) {
     int r1, r2;
     if (opt_.use_splice) {
@@ -161,6 +175,7 @@ int Worker::pump_splice(Direction& d, Endpoint& src, Endpoint& dst,
         if (moved >= kPumpBudget) break;
     }
     if (moved) WorkerStats::add(counter, moved);
+    track_stall(d, moved);
     if (d.pending == 0 && d.pipe.valid()) pipes_.put(d.pipe, true);
     if (d.eof && d.pending == 0 && !d.shut) {
         shutdown(dst.fd, SHUT_WR);
@@ -210,6 +225,7 @@ int Worker::pump_copy(Direction& d, Endpoint& src, Endpoint& dst,
         if (moved >= kPumpBudget) break;
     }
     if (moved) WorkerStats::add(counter, moved);
+    track_stall(d, moved);
     if (d.pending == 0 && d.buf) {
         bufs_.put(d.buf);
         d.buf = nullptr;
@@ -232,6 +248,8 @@ void Worker::kill(Session* s, bool abortive) {
     if (s->state == SessionState::Dead) return;
     s->state = SessionState::Dead;
     TimerList::unlink(s);
+    TimerList::unlink(&s->up.stall);
+    TimerList::unlink(&s->down.stall);
     for (Endpoint* ep : {&s->client, &s->upstream}) {
         if (ep->fd < 0) continue;
         if (abortive) set_abortive_close(ep->fd);

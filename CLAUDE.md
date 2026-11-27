@@ -50,8 +50,10 @@ python3 tests/test_relay.py build-asan/tinyrelay build-asan/tcpbench # ASan + UB
 - Never free a `Session` directly. `kill()` marks it Dead and defers the free
   to the end of the epoll batch (`graveyard_`) or the resume queue, because
   later events in the same batch may still point at it.
-- A session is in exactly one `TimerList` (`connecting_` or `relaying_`).
-  Each list has one fixed timeout, so only append at the tail.
+- A session is in exactly one of `connecting_` / `relaying_`. Each
+  direction's `StallNode` is separately in `stalled_` while it has
+  `pending` bytes (`track_stall`). Each `TimerList` has one fixed timeout,
+  so only append at the tail; `kill()` unlinks all three nodes.
 - Pipes and buffers are borrowed only while a direction has bytes in flight.
 - Upstream failover order is the `-t` order. `--prefer-ipv4/6` reorders only
   within one target's addresses. A worker's preferred address

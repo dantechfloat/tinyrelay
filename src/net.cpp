@@ -114,6 +114,11 @@ void tune_socket(int fd, const Options& opt) {
         setint(fd, IPPROTO_TCP, TCP_KEEPINTVL, opt.keepalive < 10 ? opt.keepalive : 10);
         setint(fd, IPPROTO_TCP, TCP_KEEPCNT, 3);
     }
+    if (opt.user_timeout > 0) setint(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, opt.user_timeout * 1000);
+    // Bounds the bytes parked unsent in the kernel per socket, so a slow or
+    // stalled peer pushes back on the other side instead of queueing up to
+    // a full autotuned send buffer behind it.
+    if (opt.notsent_lowat > 0) setint(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, opt.notsent_lowat);
 }
 
 int start_connect(const SockAddr& addr, const Options& opt, bool* in_progress) {

@@ -26,9 +26,15 @@ struct Endpoint {
 struct Session;
 
 // Links one direction into the worker's stall list while it holds bytes the
-// destination will not take.
+// destination will not take. Its deadline is the next periodic check, not
+// the stall deadline itself.
 struct StallNode : TimerNode {
     Session* session = nullptr;
+    Endpoint* dst = nullptr;    // the socket this direction writes to
+    uint64_t progress_ms = 0;  // last send to dst, or last check that saw dst's queue shrink
+    // dst's kernel send queue (SIOCOUTQ) at the last check; -1 after the
+    // relay wrote to dst, since the queue then grew and can't be compared.
+    int outq = -1;
 };
 
 // Bytes in flight from one socket to the other. Splice mode borrows `pipe`,
@@ -49,7 +55,11 @@ enum class SessionState : uint8_t { Connecting, Relaying, Dead };
 // deadline lists for its whole life. Each direction's StallNode is linked
 // into the stall list independently.
 struct Session : TimerNode {
-    Session() { up.stall.session = down.stall.session = this; }
+    Session() {
+        up.stall.session = down.stall.session = this;
+        up.stall.dst = &upstream;
+        down.stall.dst = &client;
+    }
 
     Endpoint client{EpKind::Client};
     Endpoint upstream{EpKind::Upstream};

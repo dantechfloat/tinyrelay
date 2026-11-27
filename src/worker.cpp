@@ -8,7 +8,9 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <linux/sockios.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -180,6 +182,7 @@ void Worker::dispatch(epoll_event& ev) {
     if (e & (EPOLLOUT | EPOLLHUP | EPOLLERR)) ep->writable = true;
 
     if (s->state == SessionState::Relaying) {
+        if ((e & EPOLLERR) && socket_failed(s, *ep)) return;
         pump(s);
     } else if (ep->kind == EpKind::Upstream) {
         on_upstream_connect_event(s, e);
@@ -197,16 +200,37 @@ void Worker::sweep() {
         s->upstream.fd = -1;
         connect_next(s);  // relinks with a fresh deadline or kills
     }
-    for (TimerNode* n; (n = relaying_.front()) && n->deadline_ms <= now_ms_;)
-        kill(static_cast<Session*>(n), false);
-    // Data waiting with no byte delivered for the whole stall timeout: the
-    // peer is gone or not reading. Reset so the client notices and retries
-    // instead of the session being kept alive by the other direction.
+    // Directions holding bytes. The relay may not hear from the destination
+    // for a long time even while its kernel queue drains (EPOLLOUT waits for
+    // a good share of the send buffer to be free), so a check that finds the
+    // queue shorter than at the previous one also counts as progress. No
+    // progress of either kind for the whole stall timeout: the peer is gone
+    // or not reading. Reset so the client notices and retries instead of
+    // the session being kept alive by the other direction.
+    const uint64_t stall_ms = static_cast<uint64_t>(opt_.stall_timeout) * 1000;
     for (TimerNode* n; (n = stalled_.front()) && n->deadline_ms <= now_ms_;) {
-        auto* s = static_cast<StallNode*>(n)->session;
-        log_err("relay: no progress for %d s, resetting session", opt_.stall_timeout);
-        WorkerStats::add(stats.stalled, 1);
-        kill(s, true);
+        auto* node = static_cast<StallNode*>(n);
+        int outq = -1;
+        if (ioctl(node->dst->fd, SIOCOUTQ, &outq) < 0) outq = -1;
+        if (outq >= 0 && node->outq >= 0 && outq < node->outq) node->progress_ms = now_ms_;
+        if (now_ms_ - node->progress_ms >= stall_ms) {
+            log_err("relay: no progress for %d s, resetting session", opt_.stall_timeout);
+            WorkerStats::add(stats.stalled, 1);
+            kill(node->session, true);
+            continue;
+        }
+        node->outq = outq;
+        stalled_.move_to_back(node, now_ms_ + stall_check_ms());
+    }
+    // Idle sessions. One with bytes waiting is not idle but possibly stuck,
+    // which is the stall check's call (it resets rather than closes), so it
+    // is only re-armed here.
+    for (TimerNode* n; (n = relaying_.front()) && n->deadline_ms <= now_ms_;) {
+        auto* s = static_cast<Session*>(n);
+        if (s->up.stall.linked() || s->down.stall.linked())
+            relaying_.move_to_back(s, now_ms_ + static_cast<uint64_t>(opt_.idle_timeout) * 1000);
+        else
+            kill(s, false);
     }
 }
 

@@ -5,6 +5,7 @@ Usage: tests/test_relay.py [path/to/tinyrelay] [path/to/tcpbench]
 Runs every test in splice mode and in --no-splice mode. IPv6 tests are
 skipped when the host cannot bind ::1.
 """
+import errno
 import hashlib
 import os
 import socket
@@ -106,10 +107,26 @@ class Relay:
             self.banner.append(line.strip())
             if "workers," in line:
                 break
-        threading.Thread(target=self.proc.stderr.read, daemon=True).start()
+        self.log = []  # stderr after the banner (-v error lines, -vv stats)
+        threading.Thread(target=self._read_log, daemon=True).start()
+
+    def _read_log(self):
+        for line in self.proc.stderr:
+            self.log.append(line.strip())
 
     def fd_count(self):
         return len(os.listdir("/proc/%d/fd" % self.proc.pid))
+
+    def socket_count(self):
+        """Open sockets (listeners included); unlike fd_count, ignores pooled pipes."""
+        d = "/proc/%d/fd" % self.proc.pid
+        n = 0
+        for f in os.listdir(d):
+            try:
+                n += os.readlink(os.path.join(d, f)).startswith("socket:")
+            except OSError:
+                pass
+        return n
 
     def close(self):
         self.proc.terminate()
@@ -315,6 +332,21 @@ def test_stall_timeout_resets_stuck_direction():
     srv.close()
 
 
+def test_stall_timeout_defaults_to_idle_timeout():
+    # Without --stall-timeout both deadlines are equal and expire in the same
+    # sweep; the stuck direction must still be handled as a stall (RST).
+    srv = Server(flood_handler)
+    lp = port()
+    with Relay([("127.0.0.1:%d" % lp, "127.0.0.1:%d" % srv.port)], ["--idle-timeout", "1", "-v"]) as r:
+        c = connect("127.0.0.1", lp)
+        time.sleep(3)  # neither read nor write
+        err = c.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+        assert err == errno.ECONNRESET, "expected a reset, SO_ERROR=%d" % err
+        assert any("no progress" in l for l in r.log), r.log
+        c.close()
+    srv.close()
+
+
 def test_stall_timeout_spares_slow_reader():
     srv = Server(flood_handler)
     lp = port()
@@ -329,6 +361,62 @@ def test_stall_timeout_spares_slow_reader():
             time.sleep(0.3)
         c.sendall(b"ping")
         assert c.recv(1), "slow reader should stay connected"
+        c.close()
+    srv.close()
+
+
+def test_stall_timeout_spares_small_reads():
+    # 1 KiB every 50 ms through an 8 KiB receive buffer: the client's window
+    # reopens (ACKs drain the relay's send queue) about twice a second, but
+    # the relay is not woken for EPOLLOUT for several seconds at a time.
+    srv = Server(flood_handler)
+    lp = port()
+    with Relay([("127.0.0.1:%d" % lp, "127.0.0.1:%d" % srv.port)],
+               ["--idle-timeout", "0", "--stall-timeout", "2", "-v"]) as r:
+        c = socket.socket()
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+        c.connect(("127.0.0.1", lp))
+        t0 = time.time()
+        while time.time() - t0 < 5:
+            # Buffered bytes stay readable after a reset; check for the RST.
+            assert c.recv(1024) and not c.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR), \
+                "relay reset the session: %s" % r.log
+            time.sleep(0.05)
+        assert not any("no progress" in l for l in r.log), r.log
+        c.close()
+    srv.close()
+
+
+def test_user_timeout_closes_half_closed_session():
+    # The client half-closes and stops reading. Its relay socket times out
+    # with nothing left for the relay to send or read on that side, so only
+    # the error event itself can end the session.
+    sent = threading.Event()
+    done = threading.Event()
+
+    def handler(c):
+        while c.recv(1 << 16):
+            pass
+        c.sendall(b"y" * (64 << 10))
+        sent.set()
+        done.wait(10)  # keep the upstream side open
+
+    srv = Server(handler)
+    lp = port()
+    with Relay([("127.0.0.1:%d" % lp, "127.0.0.1:%d" % srv.port)],
+               ["--idle-timeout", "0", "--user-timeout", "1"]) as r:
+        base = r.socket_count()
+        c = socket.socket()
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        c.connect(("127.0.0.1", lp))
+        c.shutdown(socket.SHUT_WR)
+        assert sent.wait(5)
+        assert r.socket_count() == base + 2
+        deadline = time.time() + 6
+        while r.socket_count() > base and time.time() < deadline:
+            time.sleep(0.1)
+        assert r.socket_count() == base, "relay kept the session after the client timed out"
+        done.set()
         c.close()
     srv.close()
 

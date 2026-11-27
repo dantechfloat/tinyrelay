@@ -78,6 +78,9 @@ private:
     int pump_copy(Direction& d, Endpoint& src, Endpoint& dst, std::atomic<uint64_t>& counter);
     void touch(Session* s);
     void track_stall(Direction& d, uint64_t moved);
+    // Stall list interval: a direction is checked four times per stall timeout.
+    uint64_t stall_check_ms() const { return static_cast<uint64_t>(opt_.stall_timeout) * 250; }
+    bool socket_failed(Session* s, Endpoint& ep);
     void kill(Session* s, bool abortive);
     void sweep();
     void release_transfer(Direction& d);
@@ -100,7 +103,7 @@ private:
     BufferPool bufs_;
     TimerList connecting_;  // deadline = connect timeout
     TimerList relaying_;    // deadline = idle timeout
-    TimerList stalled_;     // StallNodes; deadline = stall timeout since last send
+    TimerList stalled_;     // StallNodes; deadline = next check (stall_check_ms)
     std::vector<Session*> again_;      // yielded mid-transfer, resume next round
     std::vector<Session*> graveyard_;  // killed this round, freed at its end
 };

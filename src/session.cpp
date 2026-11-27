@@ -89,18 +89,34 @@ void Worker::touch(Session* s) {
     relaying_.move_to_back(s, now_ms_ + static_cast<uint64_t>(opt_.idle_timeout) * 1000);
 }
 
-// A direction holding bytes is (re)armed whenever it delivers some, so its
-// deadline is the stall timeout after the last successful send. The relink
-// is skipped when the deadline would not change (now_ms_ is coarse).
+// A direction holding bytes is in the stall list, checked periodically by
+// sweep(). Delivering bytes only records the time; no relink on this path.
 void Worker::track_stall(Direction& d, uint64_t moved) {
     if (opt_.stall_timeout == 0) return;
     if (d.pending == 0) {
         TimerList::unlink(&d.stall);
         return;
     }
-    const uint64_t deadline = now_ms_ + static_cast<uint64_t>(opt_.stall_timeout) * 1000;
-    if (!d.stall.linked() || (moved && d.stall.deadline_ms != deadline))
-        stalled_.move_to_back(&d.stall, deadline);
+    if (!d.stall.linked()) {
+        stalled_.push_back(&d.stall, now_ms_ + stall_check_ms());
+    } else if (!moved) {
+        return;
+    }
+    d.stall.progress_ms = now_ms_;
+    d.stall.outq = -1;
+}
+
+// A socket error only surfaces through a syscall on that socket, and a side
+// with nothing left to read or send (a half-closed client that stopped
+// reading, say) gets none from pump(). Read it here on EPOLLERR instead.
+bool Worker::socket_failed(Session* s, Endpoint& ep) {
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (getsockopt(ep.fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0) err = errno;
+    if (err == 0) return false;
+    if (err != ECONNRESET && err != EPIPE) log_err("relay: %s", strerror(err));
+    kill(s, true);
+    return true;
 }
 
 void Worker::pump(Session* s) {

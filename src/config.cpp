@@ -43,7 +43,7 @@ static void usage(FILE* out) {
         "      --buffer-size BYTES   per-direction buffer with --no-splice (default 64K)\n"
         "      --idle-timeout SEC    close sessions idle this long (default 300, 0=off)\n"
         "      --stall-timeout SEC   reset a session when one direction has data waiting\n"
-        "                            but delivers none for this long (default: the\n"
+        "                            but makes no progress for this long (default: the\n"
         "                            idle timeout, 0=off)\n"
         "      --connect-timeout SEC per-address upstream connect timeout (default 10)\n"
         "      --keepalive SEC       enable TCP keepalive with this idle time (default off)\n"

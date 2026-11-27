@@ -33,7 +33,7 @@ CMake options:
 | `--pipe-size BYTES` | Splice pipe capacity per direction. Default `256K`. |
 | `--no-splice` | Copy through user-space buffers instead of using splice (`--buffer-size`, default `64K`). |
 | `--idle-timeout SEC` | Close sessions that are idle this long. Default 300; 0 turns it off. |
-| `--stall-timeout SEC` | Reset a session when one direction has data waiting but delivers none of it for this long, even if the other direction is busy. Default: the `--idle-timeout` value; 0 turns it off. |
+| `--stall-timeout SEC` | Reset a session when one direction has data waiting but makes no progress for this long, even if the other direction is busy. Progress is the relay handing bytes to the destination socket or the destination's kernel queue shrinking. Default: the `--idle-timeout` value; 0 turns it off. |
 | `--connect-timeout SEC` | Timeout for each upstream address attempt. Default 10. |
 | `--keepalive SEC` | Turn on TCP keepalive with this idle time. |
 | `--user-timeout SEC` | Set `TCP_USER_TIMEOUT` on both sides: the kernel aborts a socket whose sent data stays unacknowledged this long. Off by default. |
@@ -125,7 +125,10 @@ Two details keep it correct:
 - Half-close: EOF on one side becomes `shutdown(SHUT_WR)` on the other, after
   the pipe drains. The opposite direction keeps flowing.
 - Resets: an RST or socket error on either side closes the other side with
-  `SO_LINGER{1,0}`, so the reset propagates.
+  `SO_LINGER{1,0}`, so the reset propagates. An error event is checked with
+  `SO_ERROR` right away, since a side with nothing left to read or send
+  (say, a half-closed client that timed out) would never report it through
+  a later `splice`/`recv`/`send`.
 - The client socket isn't read until upstream is connected. Early bytes stay
   in the kernel's receive queue.
 
@@ -138,12 +141,17 @@ or heap.
 **Stuck peers.** The idle timer is refreshed by any activity, so a session
 whose client keeps sending would never idle out even if nothing reaches the
 client any more. Each direction is therefore also in the stall list while it
-holds bytes its destination won't accept. The deadline restarts whenever
-some bytes are delivered, so slow readers are fine; a direction that delivers
-nothing for `--stall-timeout` resets the whole session. Bytes already handed
-to the kernel are outside the relay's view. `--user-timeout` covers those: it
-aborts a socket whose sent data goes unacknowledged. Both also end sessions
-whose peer deliberately stops reading for that long (a zero window).
+holds bytes its destination won't accept. Handing some bytes to the
+destination socket counts as progress. So does that socket's kernel queue
+shrinking (`SIOCOUTQ`), because the relay can go seconds without `EPOLLOUT`
+while a slow reader drains it: the kernel only wakes writers once a good
+share of the send buffer is free. The sweep checks each such direction four
+times per `--stall-timeout`, and one with no progress for the whole timeout
+resets the session (counted as `stalled=`). A session with bytes waiting is
+left to this check rather than closed by the idle timer, so when both expire
+together it is still reset. `--user-timeout` additionally aborts a socket
+whose sent data goes unacknowledged. Both also end sessions whose peer
+deliberately stops reading for that long (a zero window).
 
 **Memory.** Sessions come from a per-worker slab. Sessions killed during an
 epoll batch are freed only after the batch ends, so later events in the same
@@ -196,7 +204,9 @@ mostly the timeout and failback tests waiting on real timers. The suite covers:
 - 64 MiB echo integrity (sha256),
 - half-close in both directions, RST propagation, upstream refused,
 - connect timeout (against a probed blackhole address),
-- idle timeout, stall timeout (stuck direction reset, slow reader kept),
+- idle timeout, stall timeout (stuck direction reset, also when it defaults
+  to the idle timeout; slow and small-read readers kept), `--user-timeout`
+  ending a half-closed session,
 - `--notsent-lowat` bounding the relay's queued bytes,
 - failover targets and failback,
 - multiple rules, duplicate-listen rejection (including dual-stack vs `0.0.0.0` overlap),

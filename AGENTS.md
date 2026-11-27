@@ -52,8 +52,11 @@ python3 tests/test_relay.py build-asan/tinyrelay build-asan/tcpbench # ASan + UB
   later events in the same batch may still point at it.
 - A session is in exactly one of `connecting_` / `relaying_`. Each
   direction's `StallNode` is separately in `stalled_` while it has
-  `pending` bytes (`track_stall`). Each `TimerList` has one fixed timeout,
-  so only append at the tail; `kill()` unlinks all three nodes.
+  `pending` bytes (`track_stall`); its deadline is the next periodic check,
+  and sends only update `progress_ms`. Each `TimerList` has one fixed
+  timeout, so only append at the tail; `kill()` unlinks all three nodes.
+- The idle sweep re-arms instead of closing a session with a linked
+  `StallNode`; stuck data is the stall check's call (RST + `stalled=`).
 - Pipes and buffers are borrowed only while a direction has bytes in flight.
 - Upstream failover order is the `-t` order. `--prefer-ipv4/6` reorders only
   within one target's addresses. A worker's preferred address

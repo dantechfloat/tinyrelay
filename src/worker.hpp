@@ -64,6 +64,7 @@ private:
         // Owning, so a newly resolved list can never reuse this one's address.
         std::shared_ptr<const AddrList> gen;
         uint32_t preferred = 0;
+        bool probing = false;   // a session is retrying from addrs[0] right now
         uint64_t retry_ms = 0;  // after this, one session starts from addrs[0]
     };
 
@@ -83,6 +84,7 @@ private:
     bool socket_failed(Session* s, Endpoint& ep);
     void kill(Session* s, bool abortive);
     void sweep();
+    int wait_timeout_ms(uint64_t next_sweep_ms);
     void release_transfer(Direction& d);
     bool add_fd(int fd, Endpoint* ep, uint32_t events);
     void log_err(const char* fmt, ...) __attribute__((format(printf, 2, 3)));

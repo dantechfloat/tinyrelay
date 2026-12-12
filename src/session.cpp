@@ -67,10 +67,16 @@ void Worker::on_upstream_connect_event(Session* s, uint32_t events) {
 void Worker::on_connected(Session* s) {
     s->state = SessionState::Relaying;
     auto& rs = rule_state_[s->rule];
+    if (s->probe) {
+        s->probe = false;
+        rs.probing = false;
+    }
     // Only learn from sessions that failed over or reached addrs[0]; one
-    // that started from a stale preference must not undo a failback.
-    if ((rs.gen != s->targets || rs.preferred != s->cur_addr) &&
-        (s->attempt > 1 || s->cur_addr == 0)) {
+    // that started from a stale preference must not undo a failback. A
+    // failed-over session restarts the interval even when it lands on the
+    // address already preferred (a probe that found addrs[0] still down).
+    const bool known = rs.gen == s->targets && rs.preferred == s->cur_addr;
+    if (s->attempt > 1 || (s->cur_addr == 0 && !known)) {
         rs.gen = s->targets;
         rs.preferred = s->cur_addr;
         rs.retry_ms = now_ms_ + RuleState::kFailbackMs;
@@ -263,6 +269,10 @@ void Worker::release_transfer(Direction& d) {
 void Worker::kill(Session* s, bool abortive) {
     if (s->state == SessionState::Dead) return;
     s->state = SessionState::Dead;
+    if (s->probe) {  // gave up or was cancelled; the next session may probe
+        s->probe = false;
+        rule_state_[s->rule].probing = false;
+    }
     TimerList::unlink(s);
     TimerList::unlink(&s->up.stall);
     TimerList::unlink(&s->down.stall);

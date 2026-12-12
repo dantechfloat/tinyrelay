@@ -25,7 +25,8 @@ struct SockAddr {
 // 0.0.0.0 on the same port as `a` (either family).
 SockAddr ipv4_any(const SockAddr& a);
 
-// Splits "host:port", "[v6]:port" or ":port". Host may come back empty.
+// Splits "host:port", "[v6]:port" or ":port". Host comes back empty only
+// for ":port"; "[]:port" is an error.
 bool split_host_port(const std::string& in, std::string& host, std::string& port,
                      std::string& err);
 

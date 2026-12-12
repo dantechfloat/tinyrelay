@@ -20,6 +20,7 @@ static constexpr int kMaxEvents = 256;
 static constexpr int kAcceptBatch = 64;
 static constexpr std::size_t kMaxIdlePipes = 512;
 static constexpr std::size_t kMaxIdleBufs = 256;
+static constexpr uint64_t kSweepMs = 250;  // minimum spacing of deadline sweeps
 
 static uint64_t coarse_now_ms() {
     timespec ts;
@@ -148,10 +149,14 @@ void Worker::on_accept(Listener& l) {
         auto& rs = rule_state_[l.rule];
         s->first_addr = 0;
         if (rs.gen == s->targets && rs.preferred != 0) {
-            if (now_ms_ < rs.retry_ms)
+            // One probe at a time; on_connected() or kill() ends it and
+            // restarts the failback interval.
+            if (rs.probing || now_ms_ < rs.retry_ms) {
                 s->first_addr = rs.preferred;
-            else
-                rs.retry_ms = now_ms_ + RuleState::kFailbackMs;  // this one probes
+            } else {
+                rs.probing = true;
+                s->probe = true;
+            }
         }
         connecting_.push_back(s, UINT64_MAX);
         if (!add_fd(fd, &s->client, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET)) {
@@ -212,8 +217,11 @@ void Worker::sweep() {
         auto* node = static_cast<StallNode*>(n);
         int outq = -1;
         if (ioctl(node->dst->fd, SIOCOUTQ, &outq) < 0) outq = -1;
+        // The first reading after a send is only a baseline: on its own it
+        // can't show the queue stood still, however late it was taken.
+        const bool baseline = outq >= 0 && node->outq < 0;
         if (outq >= 0 && node->outq >= 0 && outq < node->outq) node->progress_ms = now_ms_;
-        if (now_ms_ - node->progress_ms >= stall_ms) {
+        if (!baseline && now_ms_ - node->progress_ms >= stall_ms) {
             log_err("relay: no progress for %d s, resetting session", opt_.stall_timeout);
             WorkerStats::add(stats.stalled, 1);
             kill(node->session, true);
@@ -232,6 +240,18 @@ void Worker::sweep() {
         else
             kill(s, false);
     }
+}
+
+// Sleep until the next sweep that has something due (at most 1 s), so stall
+// checks keep their spacing on an otherwise quiet worker.
+int Worker::wait_timeout_ms(uint64_t next_sweep_ms) {
+    if (!again_.empty()) return 0;
+    uint64_t due = UINT64_MAX;
+    for (TimerList* list : {&connecting_, &relaying_, &stalled_})
+        if (TimerNode* n = list->front(); n && n->deadline_ms < due) due = n->deadline_ms;
+    if (due < next_sweep_ms) due = next_sweep_ms;
+    if (due <= now_ms_) return 0;
+    return due - now_ms_ < 1000 ? static_cast<int>(due - now_ms_) : 1000;
 }
 
 void Worker::run() {
@@ -256,8 +276,7 @@ void Worker::run() {
     uint64_t last_sweep = 0;
     now_ms_ = coarse_now_ms();
     while (running_) {
-        int timeout = again_.empty() ? 1000 : 0;
-        int n = epoll_wait(epfd_, events, kMaxEvents, timeout);
+        int n = epoll_wait(epfd_, events, kMaxEvents, wait_timeout_ms(last_sweep + kSweepMs));
         if (n < 0 && errno != EINTR) {
             log_err("epoll_wait: %s", strerror(errno));
             break;
@@ -277,7 +296,7 @@ void Worker::run() {
         }
         resume.clear();
 
-        if (now_ms_ - last_sweep >= 250) {
+        if (now_ms_ - last_sweep >= kSweepMs) {
             last_sweep = now_ms_;
             sweep();
         }

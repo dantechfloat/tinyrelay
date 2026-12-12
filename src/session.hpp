@@ -67,6 +67,7 @@ struct Session : TimerNode {
     Direction down;  // upstream -> client
     SessionState state = SessionState::Connecting;
     bool queued = false;  // sitting in the worker's resume queue
+    bool probe = false;   // retrying addrs[0] for its rule (RuleState::probing)
     uint32_t rule = 0;
     uint32_t attempt = 0;     // upstream addresses tried so far
     uint32_t first_addr = 0;  // index the attempt sequence started from

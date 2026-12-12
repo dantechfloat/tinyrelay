@@ -124,6 +124,16 @@ static int lookup(const std::string& host, const std::string& port, int family, 
         SockAddr a;
         memcpy(&a.ss, ai->ai_addr, ai->ai_addrlen);
         a.len = ai->ai_addrlen;
+        if (a.family() == AF_INET6) {
+            auto* s6 = reinterpret_cast<sockaddr_in6*>(&a.ss);
+            // ::ffff:a.b.c.d is IPv4 on the wire, which -6 rules out.
+            if (family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr)) continue;
+            // The kernel ignores the scope of anything but link-local and
+            // multicast addresses; drop it so equal addresses compare equal
+            // (listen overlap check, re-resolve change detection).
+            if (!IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr) && !IN6_IS_ADDR_MULTICAST(&s6->sin6_addr))
+                s6->sin6_scope_id = 0;
+        }
         if (std::find(out.begin(), out.end(), a) == out.end()) out.push_back(a);
     }
     freeaddrinfo(res);

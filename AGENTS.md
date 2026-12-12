@@ -14,11 +14,13 @@ python3 tests/test_relay.py                                          # release b
 python3 tests/test_relay.py build-asan/tinyrelay build-asan/tcpbench # ASan + UBSan
 ```
 
-- Run the suite on both builds before committing. It takes ~30 s per run;
-  `test_failback_to_first_target` alone sleeps past the 10 s failback window
-  in each mode.
+- Run the suite on both builds before committing. It takes ~60 s per run;
+  `test_failback_to_first_target` sleeps past the 10 s failback window in
+  each mode, and `test_failback_probe_runs_alone` (splice mode only) takes
+  ~21 s.
 - Every `test_*` function runs twice (splice and `--no-splice`) via the
-  global `MODE_ARGS`; new tests are picked up automatically.
+  global `MODE_ARGS`; new tests are picked up automatically. A test that
+  doesn't depend on the mode may skip itself when `MODE_ARGS` is set.
 - `test_connect_timeout` and the IPv6 tests skip themselves when the host has
   no blackhole address or no `::1`. A skip is reported as PASS with a note.
 - Run a single test by importing the module:

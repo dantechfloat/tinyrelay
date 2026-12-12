@@ -42,7 +42,7 @@ CMake options:
 | `--no-nodelay` | Keep Nagle's algorithm on. By default `TCP_NODELAY` is set on both sides. |
 | `--fastopen` | Accept TCP Fast Open on listeners. Upstream connects never use it, so a dead upstream is detected while connecting. |
 | `--max-conns N` | Cap on concurrent sessions. |
-| `-4` / `-6` | Use IPv4 only / IPv6 only. |
+| `-4` / `-6` | Use IPv4 only / IPv6 only. With `-6`, v4-mapped addresses (`::ffff:a.b.c.d`) are skipped, since they travel as IPv4. |
 | `--prefer-ipv4` / `--prefer-ipv6` | Which family to try first when a hostname resolves to both. Applies within each target; failover targets keep their order. |
 | `--resolve-interval SEC` | Re-resolve upstream hostnames periodically. |
 | `-v` / `-vv` | `-v` logs errors. `-vv` also prints stats every 10 s. |
@@ -59,7 +59,7 @@ startup rather than truncated.
 |---|---|
 | `:PORT` | All interfaces. Uses one dual-stack `[::]` socket, so IPv4 clients arrive as v4-mapped. Falls back to `0.0.0.0` when the host has no IPv6. |
 | `[::]:PORT` | IPv6 only, so a separate `0.0.0.0:PORT` rule can coexist with it. |
-| `[2001:db8::1]:80`, `[fe80::1%eth0]:80` | IPv6 literals (scope IDs supported). |
+| `[2001:db8::1]:80`, `[fe80::1%eth0]:80` | IPv6 literals. A scope ID is kept only on link-local and multicast addresses; the kernel ignores it elsewhere. `[]:PORT` is rejected. |
 | `host:PORT` | Resolved with `AF_UNSPEC`. Every address returned is used. |
 
 Ports must be 1–65535. Two rules can't listen on the same address. Because a
@@ -79,9 +79,12 @@ a refused or unreachable address is detected before any client data is sent.
 Each worker remembers the address that worked last, so later connections skip
 a dead address or family. That memory lasts 10 s. After it, one connection
 starts from the first address again; if the primary is back, the rule fails
-back to it, otherwise the probe falls through to the next address and the
-timer restarts. A primary that drops packets therefore costs one probe
-connection a `--connect-timeout` wait every 10 s per worker.
+back to it, otherwise the probe falls through to the next address. Only one
+probe runs per rule and worker at a time; connections arriving meanwhile go
+straight to the remembered address, and the 10 s restart when the probe
+finishes. A primary that drops packets therefore costs one probe connection a
+`--connect-timeout` wait, then 10 s of direct connections, and so on, per
+worker.
 
 ## Design
 

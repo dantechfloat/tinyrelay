@@ -8,6 +8,7 @@ skipped when the host cannot bind ::1.
 import errno
 import hashlib
 import os
+import queue
 import socket
 import struct
 import subprocess
@@ -199,11 +200,15 @@ def test_half_close_client_first():
 
 
 def test_half_close_server_first():
+    received = queue.Queue()
+
     def h(c):
         c.sendall(b"banner")
         c.shutdown(socket.SHUT_WR)
-        n = len(recv_all(c))
-        assert n == 5000
+        try:
+            received.put(len(recv_all(c)))
+        except OSError as e:
+            received.put(e)
 
     srv = Server(h)
     lp = port()
@@ -212,6 +217,9 @@ def test_half_close_server_first():
         assert recv_all(s) == b"banner"  # EOF arrives, but we can still send
         s.sendall(b"y" * 5000)
         s.shutdown(socket.SHUT_WR)
+        # Wait inside the relay's lifetime: upstream must see all of it.
+        got = received.get(timeout=5)
+        assert got == 5000, got
         s.close()
     srv.close()
 
@@ -387,6 +395,42 @@ def test_stall_timeout_spares_small_reads():
     srv.close()
 
 
+def test_stall_timeout_spares_finite_burst():
+    # One burst larger than the relay's send queue, then silence, read slowly
+    # through a small window. Nothing wakes the worker but its own timers;
+    # the queue shrinks between stall checks, so the session must survive.
+    size = 185 << 10
+    payload = os.urandom(size)
+    done = threading.Event()
+
+    def h(c):
+        c.sendall(payload)
+        done.wait(30)
+
+    srv = Server(h)
+    lp = port()
+    with Relay([("127.0.0.1:%d" % lp, "127.0.0.1:%d" % srv.port)],
+               ["-n", "1", "--idle-timeout", "0", "--stall-timeout", "1", "-v"]) as r:
+        c = socket.socket()
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+        c.settimeout(5)
+        c.connect(("127.0.0.1", lp))
+        got = bytearray()
+        try:
+            while len(got) < size:
+                d = c.recv(2048)
+                assert d, "EOF after %d bytes" % len(got)
+                got += d
+                time.sleep(0.05)
+        except ConnectionResetError:
+            raise AssertionError("reset after %d bytes: %s" % (len(got), r.log))
+        assert bytes(got) == payload
+        assert not any("no progress" in l for l in r.log), r.log
+        done.set()
+        c.close()
+    srv.close()
+
+
 def test_user_timeout_closes_half_closed_session():
     # The client half-closes and stops reading. Its relay socket times out
     # with nothing left for the relay to send or read on that side, so only
@@ -474,6 +518,25 @@ def test_dual_stack_overlapping_ipv4_wildcard_rejected():
         assert r.returncode != 0 and "more than one rule" in r.stderr, r.stderr
 
 
+def test_wildcard_scope_is_not_a_distinct_listener():
+    # The kernel ignores a scope ID on [::], so both rules would share it.
+    lp = port()
+    for a, b in (("[::]:%d", "[::%%1]:%d"), ("[::%%1]:%d", "[::]:%d")):
+        r = subprocess.run([RELAY, "-f", a % lp, "-t", "127.0.0.1:1", "-f", b % lp, "-t", "127.0.0.1:2"],
+                           capture_output=True, text=True, timeout=5)
+        assert r.returncode != 0 and "more than one rule" in r.stderr, (a, b, r.stderr)
+
+
+def test_ipv6_only_skips_v4_mapped_target():
+    lp = port()
+    r = subprocess.run([RELAY, "-6", "-f", "[::]:%d" % lp, "-t", "[::ffff:127.0.0.1]:80"],
+                       capture_output=True, text=True, timeout=5)
+    assert r.returncode != 0 and "no usable address" in r.stderr, r.stderr
+    # Without -6 a mapped target is an ordinary IPv6 address.
+    with Relay([("127.0.0.1:%d" % lp, "[::ffff:127.0.0.1]:80")]) as relay:
+        assert any("[::ffff:127.0.0.1]:80" in l for l in relay.banner), relay.banner
+
+
 def test_prefer_family_keeps_target_order():
     lp = port()
     with Relay([(":%d" % lp, "[::1]:1001,127.0.0.1:1002")], ["--prefer-ipv4"]) as r:
@@ -498,7 +561,7 @@ def test_out_of_range_options_rejected():
 
 def test_bad_ports_rejected():
     lp = port()
-    for frm, to in ((":0", "127.0.0.1:80"), (":%d" % lp, "127.0.0.1:0"), (":+%d" % lp, "127.0.0.1:80"),
+    for frm, to in ((":0", "127.0.0.1:80"), ("[]:%d" % lp, "127.0.0.1:80"), (":%d" % lp, "[]:80"), (":%d" % lp, "127.0.0.1:0"), (":+%d" % lp, "127.0.0.1:80"),
                     (":%d" % lp, "127.0.0.1: 80"), (":%d" % lp, "127.0.0.1:65536")):
         assert rejected("-f", frm, "-t", to), (frm, to)
 
@@ -581,6 +644,44 @@ def test_failback_to_first_target():
             assert recv_all(s) == b"primary"
             s.close()
         primary.close()
+    backup.close()
+
+
+def test_failback_probe_runs_alone():
+    # The probe towards a primary that drops SYNs must neither hold up other
+    # clients while it waits nor leave the next one to probe straight away.
+    if MODE_ARGS:
+        return "skipped (failover does not depend on the transfer mode)"
+    host = find_blackhole()
+    if not host:
+        return "skipped (no blackhole address on this network)"
+    backup = Server(lambda c: c.sendall(b"backup"))
+    lp = port()
+
+    def fetch():
+        t0 = time.time()
+        s = connect("127.0.0.1", lp, timeout=10)
+        d = recv_all(s)
+        s.close()
+        return d, time.time() - t0
+
+    with Relay([(":%d" % lp, "%s:9,127.0.0.1:%d" % (host, backup.port))],
+               ["-n", "1", "--connect-timeout", "1"]):
+        assert fetch()[0] == b"backup"  # learns the backup preference
+        time.sleep(10.2)
+        probe = []
+        t = threading.Thread(target=lambda: probe.append(fetch()))
+        t0 = time.time()
+        t.start()
+        time.sleep(0.3)
+        d, dt = fetch()  # while the probe waits on the primary
+        assert d == b"backup" and dt < 0.5, ("during probe", d, dt)
+        t.join(5)
+        assert probe and probe[0][0] == b"backup" and probe[0][1] > 0.7, probe
+        # The interval restarts when the probe gives up, not when it started.
+        time.sleep(max(0.0, t0 + 10.5 - time.time()))
+        d, dt = fetch()
+        assert d == b"backup" and dt < 0.5, ("after probe", d, dt)
     backup.close()
 
 

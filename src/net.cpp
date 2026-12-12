@@ -62,6 +62,11 @@ bool split_host_port(const std::string& in, std::string& host, std::string& port
         }
         host = in.substr(1, close - 1);
         port = in.substr(close + 2);
+        // "[]" is not the wildcard; ":PORT" and "[::]:PORT" are.
+        if (host.empty()) {
+            err = "empty address in '" + in + "'";
+            return false;
+        }
     } else {
         auto colon = in.rfind(':');
         if (colon == std::string::npos) {
